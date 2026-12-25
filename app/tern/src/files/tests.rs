@@ -13,6 +13,7 @@ use stencil_textbuf::{Bias, ChangeSet, Rope, encoding::Meta as TextMeta};
 
 use super::{
 	client::{FileEvent, Files, Origin},
+	disk::interleave,
 	hub::{Hub, WATCH_SETTLE},
 	wire::{Disk, DiskChange, Error, Meta, Reply, Request},
 };
@@ -357,28 +358,242 @@ fn a_rename_heard_after_the_old_path_was_found_missing_takes_the_report_back() {
 	assert!(!deleted(&a) && !deleted(&b), "{:?}", a.heard);
 }
 
+/// `window`'s unsaved text, saved once its rename to `new` was told, is
+/// there and nowhere else.
+fn saved_only_at(window: &mut Window, old: &Path, new: &Path) {
+	window.files.rename(window.doc, new);
+	window.until(|w| w.heard(|e| matches!(e, FileEvent::Saved { clean: true, .. })));
+	assert_eq!(std::fs::read_to_string(new).unwrap(), "mine x\n");
+	assert!(!old.exists(), "the save brought the old name back");
+	let failed = |e: &FileEvent| matches!(e, FileEvent::SaveFailed { .. });
+	assert!(!window.heard(failed), "{:?}", window.heard);
+	let saves = |e: &&FileEvent| matches!(e, FileEvent::Saved { .. });
+	assert_eq!(window.heard.iter().filter(saves).count(), 1);
+}
+
 #[test]
-fn a_file_renamed_during_its_save_holds_the_saved_text_at_its_new_path() {
-	for round in 0..20 {
-		let (_dir, path) = fixture("old.txt", "x\n");
-		let new = path.with_file_name("new.txt");
-		let hub = hub();
-		let mut a = Window::open(&hub, &path);
-		a.type_at(0, "mine ");
-		a.until(|w| acks(w) == 1);
-		a.files.save(a.doc, None, None);
-		// Before, during or after the write, as the rounds have it.
-		thread::sleep(Duration::from_micros(round * 100));
-		std::fs::rename(&path, &new).unwrap();
-		a.files.rename(a.doc, &new);
-		let named = new.to_string_lossy().into_owned();
-		a.until(|w| {
-			w.heard(|e| matches!(e, FileEvent::Meta { meta, .. } if meta.path == named))
-				&& w.heard(|e| matches!(e, FileEvent::Saved { clean: true, .. }))
-		});
-		assert_eq!(std::fs::read_to_string(&new).unwrap(), "mine x\n", "round {round}");
-		assert!(!a.heard(|e| matches!(e, FileEvent::SaveFailed { .. })), "{:?}", a.heard);
+fn a_save_that_finds_the_file_renamed_waits_and_writes_the_new_path() {
+	let (_dir, path) = fixture("old.txt", "x\n");
+	let new = path.with_file_name("new.txt");
+	let hub = hub();
+	let mut a = Window::open(&hub, &path);
+	a.type_at(0, "mine ");
+	a.until(|w| acks(w) == 1);
+	std::fs::rename(&path, &new).unwrap();
+	a.files.save(a.doc, None, None);
+	// The save misses the file long before the rename is told.
+	thread::sleep(Duration::from_millis(200));
+	assert!(!path.exists(), "the save brought the old name back");
+	saved_only_at(&mut a, &path, &new);
+}
+
+#[test]
+fn a_file_renamed_as_its_save_replaces_it_is_not_created_under_the_old_name() {
+	let (_dir, path) = fixture("old.txt", "x\n");
+	let new = path.with_file_name("new.txt");
+	let hub = hub();
+	let mut a = Window::open(&hub, &path);
+	a.type_at(0, "mine ");
+	a.until(|w| acks(w) == 1);
+	// The save has looked at the file and written its replacement.
+	let (from, to) = (path.clone(), new.clone());
+	interleave::before_replacing(&path, move || std::fs::rename(from, to).unwrap());
+	a.files.save(a.doc, None, None);
+	let moved = new.clone();
+	a.until(|_| moved.exists());
+	saved_only_at(&mut a, &path, &new);
+}
+
+#[test]
+fn a_removed_file_is_created_anew_only_once_its_window_was_told() {
+	let (_dir, path) = fixture("gone.txt", "x\n");
+	let hub = hub();
+	let mut a = Window::open(&hub, &path);
+	a.type_at(0, "mine ");
+	a.until(|w| acks(w) == 1);
+	std::fs::remove_file(&path).unwrap();
+	a.files.save(a.doc, None, None);
+	a.until(|w| w.heard(|e| matches!(e, FileEvent::SaveFailed { .. })));
+	assert!(deleted(&a) && !path.exists() && a.files.dirty(a.doc));
+	// Recreate.
+	a.files.save(a.doc, None, None);
+	a.until(|w| w.heard(|e| matches!(e, FileEvent::Saved { clean: true, .. })));
+	assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine x\n");
+}
+
+/// Whether `window` heard that its file moved to `to`.
+fn moved_to(window: &Window, to: &Path) -> bool {
+	let to = to.to_string_lossy();
+	window.heard(|e| matches!(e, FileEvent::Moved { to: t, .. } if *t == to))
+}
+
+/// What `a` types reaches `b`, over the buffer they opened together.
+fn share_a_buffer(a: &mut Window, b: &mut Window, text: &str) {
+	a.type_at(0, text);
+	let whole = a.text();
+	b.until(|w| w.text() == whole);
+	for w in [a, b] {
+		w.drive();
+		assert!(!w.heard(|e| matches!(e, FileEvent::Reopened { .. })), "{:?}", w.heard);
 	}
+}
+
+#[test]
+fn a_rename_the_link_dropped_reaches_the_hub_once_it_is_back() {
+	let (_dir, path) = fixture("old.txt", "x\n");
+	let new = path.with_file_name("new.txt");
+	let hub = hub();
+	let (mut a, mut b) = (Window::open(&hub, &path), Window::open(&hub, &path));
+	a.files.disconnect(LOCAL);
+	std::fs::rename(&path, &new).unwrap();
+	a.files.rename(a.doc, &new);
+	a.files.in_process(LOCAL, &hub);
+	// Its hub answers the reconnect, and then hears of the rename.
+	let to = new.to_string_lossy().into_owned();
+	a.until(|w| w.heard(|e| matches!(e, FileEvent::Meta { meta, .. } if meta.path == to)));
+	b.until(|w| moved_to(w, &new));
+	share_a_buffer(&mut a, &mut b, "after ");
+}
+
+#[test]
+fn a_rename_taken_as_the_link_dropped_is_not_taken_twice() {
+	let (_dir, path) = fixture("old.txt", "x\n");
+	let (new, last) = (path.with_file_name("new.txt"), path.with_file_name("last.txt"));
+	let hub = hub();
+	let (mut a, mut b) = (Window::open(&hub, &path), Window::open(&hub, &path));
+	std::fs::rename(&path, &new).unwrap();
+	a.files.rename(a.doc, &new);
+	// The hub's word that it took it is lost with the link.
+	a.files.disconnect(LOCAL);
+	b.until(|w| moved_to(w, &new));
+	std::fs::rename(&new, &last).unwrap();
+	b.files.rename(b.doc, &last);
+	let mut c = Window::open(&hub, &last);
+	// Back, it asks by a path the file left two renames ago, tells of the
+	// first one again and hears where the file is.
+	a.files.in_process(LOCAL, &hub);
+	a.until(|w| moved_to(w, &last));
+	share_a_buffer(&mut a, &mut b, "after ");
+	assert!(!moved_to(&c, &new), "moved back: {:?}", c.heard);
+	c.files.save(c.doc, None, None);
+	c.until(|w| w.heard(|e| matches!(e, FileEvent::Saved { .. })));
+	assert_eq!(std::fs::read_to_string(&last).unwrap(), "after x\n");
+	assert!(!new.exists() && !path.exists());
+}
+
+/// The folder moved into may be named through a symlink: the next open of
+/// the file, by its real path, finds the same buffer.
+#[cfg(unix)]
+#[test]
+fn a_file_renamed_through_a_symlinked_folder_keeps_one_buffer() {
+	let (dir, path) = fixture("old.txt", "x\n");
+	let real = dir.path().join("real");
+	std::fs::create_dir(&real).unwrap();
+	std::os::unix::fs::symlink(&real, dir.path().join("link")).unwrap();
+	let new = real.canonicalize().unwrap().join("new.txt");
+	let hub = hub();
+	let mut a = Window::open(&hub, &path);
+	std::fs::rename(&path, &new).unwrap();
+	a.files.rename(a.doc, &dir.path().join("link/new.txt"));
+	// At once: this open may be resolved before the rename is.
+	let mut b = Window::open(&hub, &new);
+	share_a_buffer(&mut a, &mut b, "after ");
+	share_a_buffer(&mut b, &mut a, "both ");
+}
+
+/// The watch on the new path is another watch: an answer about the old one
+/// that comes last is not taken for it.
+#[test]
+fn a_late_answer_about_the_old_path_is_not_about_the_renamed_file() {
+	let (client, sent) = recording(FILE_RENAME_LEVEL, None);
+	let mut files = Files::new();
+	files.connect(LOCAL, &client);
+	let old = FileRef::local(Path::new("/d/old.bin"));
+	let doc = files.open(&old, true);
+	client.replay(DaemonReply::File(Reply::Failed { id: doc, error: Error::Binary(1) }));
+	files.poll().for_each(drop);
+	files.watch(doc, &old);
+	files.rename(doc, Path::new("/d/new.bin"));
+	let watches: Vec<(u64, String)> = sent
+		.lock()
+		.iter()
+		.filter_map(|request| match request {
+			DaemonRequest::File(Request::Watch { id, path }) => Some((*id, path.clone())),
+			_ => None,
+		})
+		.collect();
+	let [(was, _), (now, path)] = &watches[..] else {
+		panic!("{watches:?}");
+	};
+	assert_eq!(path, "/d/new.bin");
+	for (id, stat) in [(*now, Err(Error::Denied)), (*was, Err(Error::NotFound))] {
+		client.replay(DaemonReply::File(Reply::Stat { id, path: path.clone(), stat }));
+	}
+	let heard: Vec<FileEvent> = files.poll().collect();
+	assert_eq!(heard, [FileEvent::Watched { doc, stat: Err(Error::Denied) }]);
+	files.close(doc);
+	assert!(matches!(
+		sent.lock().last(),
+		Some(DaemonRequest::File(Request::Unwatch { id })) if id == now
+	));
+}
+
+/// A daemon left running from before [`FILE_RENAME_LEVEL`] cannot follow the
+/// file: the window opens it at its new path, so that its saves are checked
+/// against the disk like any other, and none goes to the old one.
+#[test]
+fn an_older_daemon_has_a_renamed_file_opened_at_its_new_path() {
+	let (client, sent) = recording(FILE_RENAME_LEVEL - 1, None);
+	let mut files = Files::new();
+	files.connect(LOCAL, &client);
+	let doc = files.open(&FileRef::local(Path::new("/d/old.txt")), true);
+	let meta = |id: u64, handle: u64, path: &str| {
+		DaemonReply::File(Reply::Meta {
+			id,
+			handle,
+			replica: handle,
+			meta: Meta {
+				path:      path.to_owned(),
+				text:      TextMeta::default(),
+				lossy:     false,
+				read_only: false,
+				clean:     true,
+				restored:  false,
+				disk:      None,
+			},
+			version: 0,
+			size: 0,
+		})
+	};
+	client.replay(meta(doc, 7, "/d/old.txt"));
+	files.poll().for_each(drop);
+	files.save(doc, None, None);
+	sent.lock().clear();
+	files.rename(doc, Path::new("/d/new.txt"));
+	let told = std::mem::take(&mut *sent.lock());
+	let [
+		DaemonRequest::File(Request::Open { id, path, .. }),
+		DaemonRequest::File(Request::Close { handle: 7 }),
+	] = &told[..]
+	else {
+		panic!("{told:?}");
+	};
+	assert_eq!(path, "/d/new.txt");
+	// The save under way is answered now: whoever waits for it hears of it,
+	// and its late answer is about the buffer let go.
+	let heard: Vec<FileEvent> = files.poll().collect();
+	assert!(matches!(heard[..], [FileEvent::SaveFailed { .. }]), "{heard:?}");
+	let disk = Disk { mtime: 0, size: 0, inode: 0, hash: 0 };
+	client.replay(DaemonReply::File(Reply::Saved { handle: 7, version: 0, disk }));
+	assert_eq!(files.poll().count(), 0);
+	client.replay(meta(*id, 9, "/d/new.txt"));
+	files.poll().for_each(drop);
+	files.save(doc, None, None);
+	let saves = std::mem::take(&mut *sent.lock());
+	assert!(
+		matches!(saves[..], [DaemonRequest::File(Request::Save { handle: 9, to: None, .. })]),
+		"{saves:?}"
+	);
 }
 
 /// A picture has no buffer at the hub, only a watch: it moves too.
@@ -406,61 +621,6 @@ fn a_followed_binary_file_is_followed_at_its_new_path() {
 		&mut files,
 		&mut heard,
 		|e| matches!(e, FileEvent::Watched { doc: d, stat: Ok(s) } if *d == doc && s.size == 3),
-	);
-}
-
-/// A daemon left running from before [`FILE_RENAME_LEVEL`] cannot follow the
-/// file: the next save names its new path, and the ones after it do not.
-#[test]
-fn an_older_daemon_is_told_the_new_path_by_the_next_save() {
-	let (client, sent) = recording(FILE_RENAME_LEVEL - 1, None);
-	let mut files = Files::new();
-	files.connect(LOCAL, &client);
-	let doc = files.open(&FileRef::local(Path::new("/d/old.txt")), true);
-	let meta = |id: u64, path: &str| {
-		DaemonReply::File(Reply::Meta {
-			id,
-			handle: 7,
-			replica: 1,
-			meta: Meta {
-				path:      path.to_owned(),
-				text:      TextMeta::default(),
-				lossy:     false,
-				read_only: false,
-				clean:     true,
-				restored:  false,
-				disk:      None,
-			},
-			version: 0,
-			size: 0,
-		})
-	};
-	client.replay(meta(doc, "/d/old.txt"));
-	assert_eq!(files.poll().count(), 1);
-	files.rename(doc, Path::new("/d/new.txt"));
-	files.save(doc, None, None);
-	// What it says of the old path meanwhile moves nothing back.
-	client.replay(meta(0, "/d/old.txt"));
-	assert!(!files.poll().any(|e| matches!(e, FileEvent::Moved { .. })));
-	let disk = Disk { mtime: 0, size: 0, inode: 0, hash: 0 };
-	client.replay(DaemonReply::File(Reply::Saved { handle: 7, version: 0, disk }));
-	assert_eq!(files.poll().count(), 1);
-	files.save(doc, None, None);
-	let saves: Vec<Option<String>> = sent
-		.lock()
-		.iter()
-		.filter_map(|request| match request {
-			DaemonRequest::File(Request::Save { to, .. }) => Some(to.clone()),
-			_ => None,
-		})
-		.collect();
-	assert_eq!(saves, [Some(String::from("/d/new.txt")), None]);
-	assert!(
-		!sent
-			.lock()
-			.iter()
-			.any(|r| matches!(r, DaemonRequest::File(Request::Rename { .. }))),
-		"an older daemon cannot read the request"
 	);
 }
 

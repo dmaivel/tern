@@ -230,7 +230,7 @@ pub const VERSION: u32 = 99;
 /// ([`FileRequest::Rename`](crate::files::wire::Request::Rename)).
 ///
 /// An older one ignores the request and keeps saving to the old path, so a
-/// window names the new one in its next save instead.
+/// window opens the file at its new one instead.
 pub const FILE_RENAME_LEVEL: u32 = 99;
 
 /// The first level whose windows read

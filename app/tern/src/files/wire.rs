@@ -38,7 +38,8 @@
 //!   it changed since the buffer last matched it).
 //! - [`Request::Rename`] tells the hub that a file it holds is at another path
 //!   now: it follows and saves the file there, and every window gets
-//!   [`Reply::Meta`] with the new path.
+//!   [`Reply::Meta`] with the new path. [`Reply::Renamed`] says that the hub
+//!   has taken it; until then the window tells it again after a reconnect.
 //! - The watcher reports outside changes as [`Reply::Changed`]: a clean buffer
 //!   follows the disk as an [`Reply::Edited`] with origin [`DISK`] and then
 //!   `Changed { kind: Reloaded }`; a dirty one gets `Modified` (the conflict
@@ -407,6 +408,9 @@ pub enum Request {
 	Rename {
 		/// The file.
 		handle: u64,
+		/// The window's id for it ([`Reply::Renamed`]), larger than those of
+		/// its earlier renames: one told twice counts once.
+		id:     u64,
 		/// Its new path.
 		to:     String,
 	},
@@ -672,6 +676,16 @@ pub enum Reply {
 		/// The buffer's version.
 		version: u64,
 	},
+	/// The hub took [`Request::Rename`] `id`; what it changed came before.
+	Renamed {
+		/// The file.
+		handle: u64,
+		/// The request.
+		id:     u64,
+		/// The file is where that rename put it; not when it moved on since,
+		/// to the path [`Reply::Meta`] told last.
+		here:   bool,
+	},
 	/// `handle`'s stored versions in its repository (first read, or the
 	/// index or `HEAD` changed them); `None`: it is in no repository, is
 	/// untracked or too large.
@@ -805,8 +819,8 @@ impl From<&Request> for pb::Request {
 			Request::Reopen { handle, encoding } => {
 				Kind::Reopen(w::Reopen { handle: *handle, encoding: encoding.clone() })
 			},
-			Request::Rename { handle, to } => {
-				Kind::Rename(w::Rename { handle: *handle, to: to.clone() })
+			Request::Rename { handle, id, to } => {
+				Kind::Rename(w::Rename { handle: *handle, id: *id, to: to.clone() })
 			},
 			Request::Close { handle } => Kind::Close(w::Close { handle: *handle }),
 			Request::Stat { id, path } => Kind::Stat(w::Stat { id: *id, path: path.clone() }),
@@ -904,7 +918,7 @@ impl TryFrom<pb::Request> for Request {
 			},
 			Kind::Revert(m) => Self::Revert { handle: m.handle },
 			Kind::Reopen(m) => Self::Reopen { handle: m.handle, encoding: m.encoding },
-			Kind::Rename(m) => Self::Rename { handle: m.handle, to: m.to },
+			Kind::Rename(m) => Self::Rename { handle: m.handle, id: m.id, to: m.to },
 			Kind::Close(m) => Self::Close { handle: m.handle },
 			Kind::Stat(m) => Self::Stat { id: m.id, path: m.path },
 			Kind::DeleteNote(m) => Self::DeleteNote { path: m.path },
@@ -1030,6 +1044,9 @@ impl From<&Reply> for pb::Reply {
 			},
 			Reply::Resumed { id, handle, version } => {
 				Kind::Resumed(w::Resumed { id: *id, handle: *handle, version: *version })
+			},
+			Reply::Renamed { handle, id, here } => {
+				Kind::Renamed(w::Renamed { handle: *handle, id: *id, here: *here })
 			},
 			Reply::Git { handle, bases, staged } => {
 				let (staged, why) = match staged {
@@ -1174,6 +1191,7 @@ impl TryFrom<pb::Reply> for Reply {
 				error: Error::try_from(m.error.ok_or(DecodeError::Malformed)?)?,
 			},
 			Kind::Resumed(m) => Self::Resumed { id: m.id, handle: m.handle, version: m.version },
+			Kind::Renamed(m) => Self::Renamed { handle: m.handle, id: m.id, here: m.here },
 			Kind::Git(m) => Self::Git {
 				handle: m.handle,
 				bases:  m.bases.map(GitBases::from),
@@ -1730,7 +1748,7 @@ mod tests {
 			},
 			Request::Revert { handle: 15 },
 			Request::Reopen { handle: 16, encoding: String::from("windows-1252") },
-			Request::Rename { handle: 25, to: String::from("/new.txt") },
+			Request::Rename { handle: 25, id: 26, to: String::from("/new.txt") },
 			Request::Close { handle: 17 },
 			Request::Stat { id: 18, path: String::from("/d") },
 			Request::DeleteNote { path: String::from("note:0123abcd") },
@@ -1875,6 +1893,7 @@ mod tests {
 			Reply::Failed { id: 23, error: Error::Binary(24) },
 			Reply::Failed { id: 23, error: Error::TooLarge(25) },
 			Reply::Resumed { id: 26, handle: 27, version: 28 },
+			Reply::Renamed { handle: 27, id: 28, here: true },
 			Reply::Git { handle: 29, bases: None, staged: None },
 			Reply::Git {
 				handle: 30,

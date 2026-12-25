@@ -133,13 +133,12 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 			}
 			true
 		},
-		FileEvent::Moved { doc, from, to } => {
-			// The window that renamed or saved it shows the new path already.
+		FileEvent::Moved { doc, to } => {
 			let Some(file) = app
 				.files
 				.doc_mut(doc)
 				.map(|d| d.file.clone())
-				.filter(|f| !f.is_note() && f.path == Path::new(&from))
+				.filter(|f| !f.is_note() && f.path != Path::new(&to))
 			else {
 				return false;
 			};
