@@ -9,14 +9,20 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use stencil_textbuf::{Bias, ChangeSet, Rope};
+use stencil_textbuf::{Bias, ChangeSet, Rope, encoding::Meta as TextMeta};
 
 use super::{
 	client::{FileEvent, Files, Origin},
 	hub::{Hub, WATCH_SETTLE},
-	wire::{DiskChange, Error},
+	wire::{Disk, DiskChange, Error, Meta, Reply, Request},
 };
-use crate::session::{file::FileRef, hosts::LOCAL};
+use crate::{
+	daemon::{
+		client::recording,
+		wire::{FILE_RENAME_LEVEL, Reply as DaemonReply, Request as DaemonRequest},
+	},
+	session::{file::FileRef, hosts::LOCAL},
+};
 
 /// How long a test waits for the hub.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -293,6 +299,169 @@ fn a_window_that_was_away_catches_up_and_resends_what_it_typed() {
 	}
 	assert_eq!(a.text(), "offline base\nonline ");
 	assert!(!a.heard(|e| matches!(e, FileEvent::Reopened { .. })));
+}
+
+/// Whether `window` heard that its file is gone.
+fn deleted(window: &Window) -> bool {
+	disk_changes(window, DiskChange::Deleted) > 0
+}
+
+#[test]
+fn a_renamed_file_keeps_its_unsaved_text_and_saves_under_its_new_name() {
+	let (dir, path) = fixture("old.txt", "x\n");
+	let new = path.with_file_name("new.txt");
+	let hub = Arc::new(Hub::start(Some(dir.path().join("journals"))).expect("hub"));
+	let (mut a, mut b) = (Window::open(&hub, &path), Window::open(&hub, &path));
+	a.type_at(0, "mine ");
+	a.until(|w| acks(w) == 1);
+	std::fs::rename(&path, &new).unwrap();
+	a.files.rename(a.doc, &new);
+	// The other window follows; the one that renamed it knows.
+	let to = new.to_string_lossy().into_owned();
+	b.until(|w| w.heard(|e| matches!(e, FileEvent::Moved { to: t, .. } if *t == to)));
+	thread::sleep(WATCH_SETTLE * 2 + Duration::from_millis(300));
+	a.drive();
+	b.drive();
+	assert!(!deleted(&a) && !deleted(&b), "{:?}", a.heard);
+	assert!(!a.heard(|e| matches!(e, FileEvent::Moved { .. })), "{:?}", a.heard);
+	assert!(a.files.dirty(a.doc));
+	a.files.save(a.doc, None, None);
+	a.until(|w| w.heard(|e| matches!(e, FileEvent::Saved { clean: true, .. })));
+	assert_eq!(std::fs::read_to_string(&new).unwrap(), "mine x\n");
+	assert!(!path.exists(), "the old name came back");
+	// The new path is the one followed now.
+	std::fs::write(&new, "theirs\n").unwrap();
+	a.until(|w| w.text() == "theirs\n");
+	std::fs::remove_file(&new).unwrap();
+	a.until(deleted);
+}
+
+#[test]
+fn a_rename_heard_after_the_old_path_was_found_missing_takes_the_report_back() {
+	let (_dir, path) = fixture("old.txt", "x\n");
+	let new = path.with_file_name("new.txt");
+	let hub = hub();
+	let mut a = Window::open(&hub, &path);
+	std::fs::rename(&path, &new).unwrap();
+	a.until(deleted);
+	a.heard.clear();
+	a.files.rename(a.doc, &new);
+	a.until(|w| {
+		w.heard(|e| matches!(e, FileEvent::Meta { meta, .. } if meta.disk.is_some() && meta.clean))
+	});
+	// A window opening it now hears nothing of a deletion.
+	thread::sleep(WATCH_SETTLE * 2);
+	let mut b = Window::open(&hub, &new);
+	b.drive();
+	a.drive();
+	assert!(!deleted(&a) && !deleted(&b), "{:?}", a.heard);
+}
+
+#[test]
+fn a_file_renamed_during_its_save_holds_the_saved_text_at_its_new_path() {
+	for round in 0..20 {
+		let (_dir, path) = fixture("old.txt", "x\n");
+		let new = path.with_file_name("new.txt");
+		let hub = hub();
+		let mut a = Window::open(&hub, &path);
+		a.type_at(0, "mine ");
+		a.until(|w| acks(w) == 1);
+		a.files.save(a.doc, None, None);
+		// Before, during or after the write, as the rounds have it.
+		thread::sleep(Duration::from_micros(round * 100));
+		std::fs::rename(&path, &new).unwrap();
+		a.files.rename(a.doc, &new);
+		let named = new.to_string_lossy().into_owned();
+		a.until(|w| {
+			w.heard(|e| matches!(e, FileEvent::Meta { meta, .. } if meta.path == named))
+				&& w.heard(|e| matches!(e, FileEvent::Saved { clean: true, .. }))
+		});
+		assert_eq!(std::fs::read_to_string(&new).unwrap(), "mine x\n", "round {round}");
+		assert!(!a.heard(|e| matches!(e, FileEvent::SaveFailed { .. })), "{:?}", a.heard);
+	}
+}
+
+/// A picture has no buffer at the hub, only a watch: it moves too.
+#[test]
+fn a_followed_binary_file_is_followed_at_its_new_path() {
+	let (_dir, path) = fixture("old.bin", "\0");
+	let new = path.with_file_name("new.bin");
+	let hub = hub();
+	let mut files = Files::new();
+	files.in_process(LOCAL, &hub);
+	let file = FileRef::local(&path);
+	let doc = files.open(&file, true);
+	let mut heard = Vec::new();
+	wait(&mut files, &mut heard, |e| matches!(e, FileEvent::Failed { error: Error::Binary(_), .. }));
+	files.watch(doc, &file);
+	wait(&mut files, &mut heard, |e| matches!(e, FileEvent::Watched { stat: Ok(_), .. }));
+	std::fs::rename(&path, &new).unwrap();
+	files.rename(doc, &new);
+	thread::sleep(WATCH_SETTLE);
+	heard.clear();
+	heard.extend(files.poll());
+	assert!(!matches!(heard.last(), Some(FileEvent::Watched { stat: Err(_), .. })), "{heard:?}");
+	std::fs::write(&new, "\0\0\0").unwrap();
+	wait(
+		&mut files,
+		&mut heard,
+		|e| matches!(e, FileEvent::Watched { doc: d, stat: Ok(s) } if *d == doc && s.size == 3),
+	);
+}
+
+/// A daemon left running from before [`FILE_RENAME_LEVEL`] cannot follow the
+/// file: the next save names its new path, and the ones after it do not.
+#[test]
+fn an_older_daemon_is_told_the_new_path_by_the_next_save() {
+	let (client, sent) = recording(FILE_RENAME_LEVEL - 1, None);
+	let mut files = Files::new();
+	files.connect(LOCAL, &client);
+	let doc = files.open(&FileRef::local(Path::new("/d/old.txt")), true);
+	let meta = |id: u64, path: &str| {
+		DaemonReply::File(Reply::Meta {
+			id,
+			handle: 7,
+			replica: 1,
+			meta: Meta {
+				path:      path.to_owned(),
+				text:      TextMeta::default(),
+				lossy:     false,
+				read_only: false,
+				clean:     true,
+				restored:  false,
+				disk:      None,
+			},
+			version: 0,
+			size: 0,
+		})
+	};
+	client.replay(meta(doc, "/d/old.txt"));
+	assert_eq!(files.poll().count(), 1);
+	files.rename(doc, Path::new("/d/new.txt"));
+	files.save(doc, None, None);
+	// What it says of the old path meanwhile moves nothing back.
+	client.replay(meta(0, "/d/old.txt"));
+	assert!(!files.poll().any(|e| matches!(e, FileEvent::Moved { .. })));
+	let disk = Disk { mtime: 0, size: 0, inode: 0, hash: 0 };
+	client.replay(DaemonReply::File(Reply::Saved { handle: 7, version: 0, disk }));
+	assert_eq!(files.poll().count(), 1);
+	files.save(doc, None, None);
+	let saves: Vec<Option<String>> = sent
+		.lock()
+		.iter()
+		.filter_map(|request| match request {
+			DaemonRequest::File(Request::Save { to, .. }) => Some(to.clone()),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(saves, [Some(String::from("/d/new.txt")), None]);
+	assert!(
+		!sent
+			.lock()
+			.iter()
+			.any(|r| matches!(r, DaemonRequest::File(Request::Rename { .. }))),
+		"an older daemon cannot read the request"
+	);
 }
 
 /// A stat the link dropped fails rather than staying asked forever (a

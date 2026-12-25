@@ -36,6 +36,9 @@
 //! - [`Request::Save`] → [`Reply::Saved`] to every window, or
 //!   [`Reply::SaveFailed`] to the one saving (with the disk as it is now when
 //!   it changed since the buffer last matched it).
+//! - [`Request::Rename`] tells the hub that a file it holds is at another path
+//!   now: it follows and saves the file there, and every window gets
+//!   [`Reply::Meta`] with the new path.
 //! - The watcher reports outside changes as [`Reply::Changed`]: a clean buffer
 //!   follows the disk as an [`Reply::Edited`] with origin [`DISK`] and then
 //!   `Changed { kind: Reloaded }`; a dirty one gets `Modified` (the conflict
@@ -398,6 +401,14 @@ pub enum Request {
 		handle:   u64,
 		/// The encoding's label.
 		encoding: String,
+	},
+	/// `handle`'s file was renamed or moved on disk: the buffer, with its
+	/// unsaved changes, is `to`'s from now on.
+	Rename {
+		/// The file.
+		handle: u64,
+		/// Its new path.
+		to:     String,
 	},
 	/// The window no longer shows `handle`; the last window closing it drops
 	/// the buffer, saved or not (a dirty block asks before it closes).
@@ -794,6 +805,9 @@ impl From<&Request> for pb::Request {
 			Request::Reopen { handle, encoding } => {
 				Kind::Reopen(w::Reopen { handle: *handle, encoding: encoding.clone() })
 			},
+			Request::Rename { handle, to } => {
+				Kind::Rename(w::Rename { handle: *handle, to: to.clone() })
+			},
 			Request::Close { handle } => Kind::Close(w::Close { handle: *handle }),
 			Request::Stat { id, path } => Kind::Stat(w::Stat { id: *id, path: path.clone() }),
 			Request::DeleteNote { path } => Kind::DeleteNote(w::DeleteNote { path: path.clone() }),
@@ -890,6 +904,7 @@ impl TryFrom<pb::Request> for Request {
 			},
 			Kind::Revert(m) => Self::Revert { handle: m.handle },
 			Kind::Reopen(m) => Self::Reopen { handle: m.handle, encoding: m.encoding },
+			Kind::Rename(m) => Self::Rename { handle: m.handle, to: m.to },
 			Kind::Close(m) => Self::Close { handle: m.handle },
 			Kind::Stat(m) => Self::Stat { id: m.id, path: m.path },
 			Kind::DeleteNote(m) => Self::DeleteNote { path: m.path },
@@ -1715,6 +1730,7 @@ mod tests {
 			},
 			Request::Revert { handle: 15 },
 			Request::Reopen { handle: 16, encoding: String::from("windows-1252") },
+			Request::Rename { handle: 25, to: String::from("/new.txt") },
 			Request::Close { handle: 17 },
 			Request::Stat { id: 18, path: String::from("/d") },
 			Request::DeleteNote { path: String::from("note:0123abcd") },

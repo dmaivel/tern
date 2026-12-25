@@ -915,6 +915,10 @@ enum Msg {
 		handle:  u64,
 		/// The version compared.
 		version: u64,
+		/// The path compared.
+		path:    PathBuf,
+		/// Why it was.
+		kind:    CheckKind,
 		/// What was found.
 		check:   Check,
 	},
@@ -1099,6 +1103,8 @@ struct Entry {
 	saving:     bool,
 	/// A save to run after it.
 	save_next:  Option<SaveRequest>,
+	/// Its file was renamed while the save ran: where it is now.
+	renamed:    Option<PathBuf>,
 	/// A comparison with the disk runs.
 	checking:   bool,
 	/// The disk changed again meanwhile.
@@ -1152,6 +1158,7 @@ impl Entry {
 			replicas: Vec::new(),
 			saving: false,
 			save_next: None,
+			renamed: None,
 			checking: false,
 			recheck: false,
 			settling: None,
@@ -1590,7 +1597,9 @@ impl State {
 				}
 				self.tell_stat(conn, id, &path);
 			},
-			Msg::Checked { handle, version, check } => self.checked(handle, version, check),
+			Msg::Checked { handle, version, path, kind, check } => {
+				self.checked(handle, version, &path, kind, check);
+			},
 			Msg::Journaled { handle, path, version } => self.journaled(handle, &path, version),
 			Msg::Stop => {},
 		}
@@ -1784,6 +1793,11 @@ impl State {
 			Request::Revert { handle } => {
 				if self.may_edit(conn, handle) {
 					self.check(handle, CheckKind::Revert(None));
+				}
+			},
+			Request::Rename { handle, to } => {
+				if self.may_edit(conn, handle) {
+					self.rename(handle, expand_home(&to));
 				}
 			},
 			Request::Reopen { handle, encoding } => {
@@ -2763,6 +2777,17 @@ impl State {
 			return;
 		};
 		entry.saving = false;
+		if let Some(moved) = entry
+			.renamed
+			.take()
+			.filter(|p| to.is_none() && *p != entry.path)
+		{
+			// The save went to the old path, before or after the rename: written
+			// again at the new one, over what the first may have left there.
+			let over = result.ok().map(|written| written.disk.hash);
+			self.repath(handle, moved);
+			return self.start_save(handle, SaveRequest { conn, to: None, over, create_dirs: false });
+		}
 		match result {
 			Ok(written) => {
 				tracing::debug!(id = handle, path = %to.as_ref().unwrap_or(&entry.path).display(),
@@ -2780,11 +2805,10 @@ impl State {
 				}
 				let moved = to.filter(|to| *to != entry.path);
 				if let Some(to) = moved {
-					let from = std::mem::replace(&mut entry.path, to.clone());
 					if entry.note.take().is_some() {
 						// Saved As a file of its own: the note is gone.
 						entry.save_at = None;
-						let note = from.clone();
+						let note = entry.path.clone();
 						self.pool.run(move || {
 							if let Err(error) = std::fs::remove_file(&note)
 								&& error.kind() != io::ErrorKind::NotFound
@@ -2794,24 +2818,7 @@ impl State {
 							}
 						});
 					}
-					if let Some(dir) = &self.journals
-						&& entry.journaled.is_some()
-					{
-						journal::remove(dir, &from);
-						entry.journaled = None;
-						entry.journal_at = Some(Instant::now());
-					}
-					self.paths.remove(&from);
-					self.unwatch(&from);
-					if let Some(watch) = &self.watch {
-						watch.add(&to);
-					}
-					// Another buffer of the new path follows the disk as its
-					// watch tells it.
-					self.paths.insert(to, handle);
-					self.broadcast_meta(handle);
-					// Another path: maybe another repository.
-					self.read_git([handle]);
+					self.repath(handle, to);
 				}
 				self.broadcast(handle, &Reply::Saved { handle, version, disk: written.disk });
 				if let Some(entry) = self.files.get(&handle)
@@ -2858,6 +2865,74 @@ impl State {
 		self.check(handle, CheckKind::Watch);
 	}
 
+	/// `handle`'s file was renamed to `to` on disk: the buffer follows, once
+	/// a save on its way to the old path is done.
+	fn rename(&mut self, handle: u64, to: PathBuf) {
+		let Some(entry) = self.files.get_mut(&handle) else {
+			return;
+		};
+		if entry.note.is_some() {
+			return;
+		}
+		if entry.saving {
+			entry.renamed = Some(to);
+			return;
+		}
+		if entry.path == to {
+			return;
+		}
+		self.repath(handle, to);
+		// The watch on the new path starts now: what changed there since the
+		// rename is looked for once.
+		if let Some(entry) = self.files.get_mut(&handle) {
+			let now = Instant::now();
+			entry.settling = Some((now, now));
+		}
+	}
+
+	/// `handle` is `to` from now on: its watch, journal, language server and
+	/// stored versions follow, and its windows hear.
+	fn repath(&mut self, handle: u64, to: PathBuf) {
+		let Some(entry) = self.files.get_mut(&handle) else {
+			return;
+		};
+		tracing::debug!(id = handle, from = %entry.path.display(), to = %to.display(),
+			"file buffer moved");
+		let from = std::mem::replace(&mut entry.path, to.clone());
+		// What the old path turned into says nothing of the new one.
+		entry.settling = None;
+		if entry.seen == Some(Outside::Deleted) {
+			entry.seen = None;
+		}
+		if let Some(dir) = &self.journals {
+			if entry.journaled.take().is_some() {
+				journal::remove(dir, &from);
+			}
+			entry.journal_at = Some(Instant::now());
+		}
+		let loaded = entry.loading.is_none();
+		let (version, text) = (entry.version(), entry.rope.snapshot());
+		if self.paths.get(&from) == Some(&handle) {
+			self.paths.remove(&from);
+		}
+		self.unwatch(&from);
+		if let Some(watch) = &self.watch {
+			watch.add(&to);
+		}
+		// Another buffer of the new path follows the disk as its watch tells
+		// it.
+		self.paths.insert(to.clone(), handle);
+		if loaded {
+			// What the server said of the old path; it speaks of the new one next.
+			self.broadcast(handle, &Reply::LspDiagnostics { handle, diagnostics: Vec::new() });
+			self.lsp.did_close(&from);
+			self.lsp.did_open(to, version, text);
+		}
+		self.broadcast_meta(handle);
+		// Another path: maybe another repository.
+		self.read_git([handle]);
+	}
+
 	/// Compares `handle` with its file on a worker.
 	fn check(&mut self, handle: u64, kind: CheckKind) {
 		let Some(entry) = self.files.get_mut(&handle) else {
@@ -2878,16 +2953,23 @@ impl State {
 		let (version, tx) = (entry.version(), self.tx.clone());
 		self.pool.run(move || {
 			let check = job.run();
-			let _ = tx.send(Msg::Checked { handle, version, check });
+			let CheckJob { path, kind, .. } = job;
+			let _ = tx.send(Msg::Checked { handle, version, path, kind, check });
 		});
 	}
 
-	/// What the comparison of `handle` at `version` with its file found.
-	fn checked(&mut self, handle: u64, version: u64, check: Check) {
+	/// What the comparison of `handle` at `version` with the file at `path`
+	/// found.
+	fn checked(&mut self, handle: u64, version: u64, path: &Path, kind: CheckKind, check: Check) {
 		let Some(entry) = self.files.get_mut(&handle) else {
 			return;
 		};
 		entry.checking = false;
+		if entry.path != path {
+			// Renamed meanwhile: the old path is no longer its file.
+			entry.recheck = false;
+			return self.check(handle, kind);
+		}
 		match check {
 			Check::Unchanged => {},
 			Check::Touched(disk) => {

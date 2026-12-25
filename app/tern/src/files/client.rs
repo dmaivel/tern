@@ -56,7 +56,7 @@ use super::wire::{
 	ReplaceTarget, Reply, Request, SaveFailure, Stat as WireStat,
 };
 use crate::{
-	daemon::client::Client,
+	daemon::{client::Client, wire::FILE_RENAME_LEVEL},
 	session::{file::FileRef, hosts::HostId},
 };
 
@@ -108,6 +108,15 @@ pub enum FileEvent {
 		size:    u64,
 		/// The answer to the open: the text follows as `Chunk`s.
 		first:   bool,
+	},
+	/// Another window renamed or moved `doc`'s file, or saved it as another.
+	Moved {
+		/// The document.
+		doc:  u64,
+		/// Its path until now, as the hub named it.
+		from: String,
+		/// Its path now.
+		to:   String,
 	},
 	/// A piece of `doc`'s text: it replaces the text from `offset` on (a
 	/// load that restarted in another encoding sends offset 0 again).
@@ -404,6 +413,15 @@ impl Link {
 			Self::Hub { .. } => true,
 		}
 	}
+
+	/// Whether its hub follows a renamed file ([`Request::Rename`]).
+	fn renames(&self) -> bool {
+		match self {
+			Self::Daemon { client, .. } => client.level() >= FILE_RENAME_LEVEL,
+			#[cfg(native)]
+			Self::Hub { .. } => true,
+		}
+	}
 }
 
 /// A request waiting for its answer.
@@ -485,6 +503,8 @@ enum Held {
 		/// Create missing parent directories.
 		create_dirs: bool,
 	},
+	/// Follow the file to its new path.
+	Rename(String),
 	/// Revert.
 	Revert,
 	/// Reopen in an encoding.
@@ -517,6 +537,9 @@ struct Doc {
 	resuming: Option<u64>,
 	/// The hub refused its changes.
 	refused:  bool,
+	/// Where the file was renamed to, for a hub too old to follow it
+	/// ([`FILE_RENAME_LEVEL`]): the next save names it.
+	moved:    Option<String>,
 }
 
 /// The window's file contents on every host (see the [module docs](self)).
@@ -686,6 +709,7 @@ impl Files {
 			held: Vec::new(),
 			resuming: None,
 			refused: false,
+			moved: None,
 		});
 		self.tickets.insert(doc, Ticket::Open);
 		self.ask(file.host, doc, Request::Open { id: doc, path, create });
@@ -1121,6 +1145,26 @@ impl Files {
 		}
 	}
 
+	/// `doc`'s file was renamed or moved to `to` on disk: its hub follows and
+	/// saves it there from now on, unsaved changes kept.
+	pub fn rename(&mut self, doc: u64, to: &Path) {
+		let to = path_string(to);
+		if let Some(Ticket::Watch(host, path)) = self.tickets.get_mut(&doc) {
+			if let Some(link) = self.links.get(host) {
+				link.send(Request::Unwatch { id: doc });
+				link.send(Request::Watch { id: doc, path: to.clone() });
+			}
+			*path = to;
+			return;
+		}
+		let Some(d) = self.docs.get_mut(&doc).filter(|d| d.path != to) else {
+			return;
+		};
+		// A link that drops before the hub hears resumes at the new path.
+		d.path.clone_from(&to);
+		self.hold(doc, Held::Rename(to));
+	}
+
 	/// Saves `doc` (to `to` for Save As) once the window's changes are
 	/// acknowledged; `over` is the disk content hash the user chose to
 	/// overwrite after a [`SaveFailure::Changed`].
@@ -1256,7 +1300,15 @@ impl Files {
 			closed |= matches!(held, Held::Close);
 			link.send(match held {
 				Held::Save { to, over, create_dirs } => {
+					let to = to.or_else(|| d.moved.clone());
 					Request::Save { handle, version: d.sync.version(), to, over, create_dirs }
+				},
+				Held::Rename(to) => {
+					if !link.renames() {
+						d.moved = Some(to);
+						continue;
+					}
+					Request::Rename { handle, to }
 				},
 				Held::Revert => Request::Revert { handle },
 				Held::Reopen(encoding) => Request::Reopen { handle, encoding },
@@ -1389,7 +1441,13 @@ impl Files {
 					return;
 				};
 				let d = self.docs.get_mut(&doc).expect("handles name documents");
-				d.path.clone_from(&meta.path);
+				// A hub that cannot follow a rename still names the old path.
+				if d.moved.is_none() && d.path != meta.path {
+					let from = std::mem::replace(&mut d.path, meta.path.clone());
+					self
+						.events
+						.push(FileEvent::Moved { doc, from, to: meta.path.clone() });
+				}
 				if meta.clean {
 					d.clean = Some(version);
 				}
@@ -1431,6 +1489,7 @@ impl Files {
 				d.total = size;
 				d.resuming = None;
 				d.refused = false;
+				d.moved = None;
 				self.by_handle.insert((host, handle), doc);
 				self.events.push(if resumed.is_none() {
 					FileEvent::Meta { doc, meta, version, size, first: true }
@@ -1551,6 +1610,7 @@ impl Files {
 				};
 				let d = self.docs.get_mut(&doc).expect("handles name documents");
 				d.clean = Some(version);
+				d.moved = None;
 				let clean = !d.dirty();
 				self.events.push(FileEvent::Saved { doc, disk, clean });
 			},

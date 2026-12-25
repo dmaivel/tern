@@ -261,6 +261,11 @@ message Request {
   message Close {
     uint64 handle = 1;
   }
+  // A file was renamed on disk (level 99): its buffer goes on at `to`.
+  message Rename {
+    uint64 handle = 1;
+    string to = 2;
+  }
   // What a path is: `Reply.Stat`.
   message Stat {
     uint64 id = 1;
@@ -376,6 +381,7 @@ message Request {
     WorkspaceSymbols workspace_symbols = 21;
     EndWorkspaceSymbols end_workspace_symbols = 22;
     Thumbnail thumbnail = 23;
+    Rename rename = 24;
   }
 }
 
