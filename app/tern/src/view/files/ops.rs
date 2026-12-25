@@ -7,7 +7,9 @@
 //! The rename field is one `input.ft-rename` floating over the row's label
 //! inside `.ft-main` (never in the row pool, so recycling can't destroy
 //! it), with `div.ft-rename-msg` under it for validation; a new entry is the
-//! same field at the row where the item will sort, with `.phantom`.
+//! same field at the row where the item will sort, with `.phantom`. The
+//! rows make room ([`Naming`]): the field's fill lets a glass window's
+//! desktop through, and would let them through too.
 
 use std::path::{Path, PathBuf};
 
@@ -54,6 +56,23 @@ impl OpsState {
 	pub(super) const fn is_renaming(&self) -> bool {
 		self.field.is_some()
 	}
+
+	/// What the open field asks of the rows.
+	pub(super) fn naming(&self) -> Option<Naming> {
+		self.field.as_ref().map(|f| match f.edit {
+			Edit::Rename { .. } => Naming::Rename(f.row),
+			Edit::New { .. } => Naming::New(f.row),
+		})
+	}
+}
+
+/// Which rows give way to the open name field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Naming {
+	/// The field stands in for this row's label.
+	Rename(usize),
+	/// The field takes this row's place: it and the ones after move down.
+	New(usize),
 }
 
 /// The inline name field.
@@ -366,7 +385,9 @@ fn show_field(
 			.on(body, EventKind::Scroll, |doc, _| crate::view::defer(doc, place));
 	}
 	app.tree.ops.field = Some(Field { input, msg, row, edit });
+	app.ui.toggle_class(body, "naming", phantom);
 	place(app);
+	super::rows::fill(app, None);
 }
 
 /// Keeps the field over its row as the body scrolls (the field's px are the
@@ -499,6 +520,9 @@ fn close(app: &mut Tern) -> Option<Field> {
 	let field = app.tree.ops.field.take()?;
 	app.ui.remove(field.input);
 	app.ui.remove(field.msg);
+	let body = super::body(app);
+	app.ui.remove_class(body, "naming");
+	super::rows::fill(app, None);
 	Some(field)
 }
 

@@ -13,6 +13,10 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+- Naming a file in Files showed another name through the field in see-through windows, and a new file's field covered the row below
+
 ## 1.0.4
 
 ### Added

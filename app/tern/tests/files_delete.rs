@@ -1,5 +1,5 @@
-//! Delete, ⇧Delete and New Folder's key in the Files pane, in a headless
-//! window.
+//! Delete, ⇧Delete, the name field and New Folder's key in the Files pane, in
+//! a headless window.
 
 use std::path::PathBuf;
 
@@ -178,6 +178,59 @@ fn shift_delete_confirmed_deletes_the_file() {
 	folder.run("files wait");
 	assert!(!folder.doomed.exists());
 	assert!(folder.kept.exists());
+}
+
+/// The field for a name is see-through in a glass window, so no row's name
+/// may show under it: a renamed row drops its own, and the rows from a new
+/// entry's place on move down until the field closes.
+#[test]
+fn no_name_shows_under_the_name_field() {
+	/// The top and bottom of each name shown, from the top down.
+	fn names(folder: &mut Folder) -> Vec<(f32, f32)> {
+		let ui = &mut folder.session.app().ui;
+		let mut shown = Vec::new();
+		for name in ui.query_all(".ft-row .lbl").expect("a selector") {
+			if ui.visible(name) {
+				let r = ui.rect(name).raw();
+				shown.push((r.y, r.y + r.h));
+			}
+		}
+		shown.sort_by(|a, b| a.0.total_cmp(&b.0));
+		shown
+	}
+	fn field(folder: &mut Folder) -> (f32, f32) {
+		let ui = &mut folder.session.app().ui;
+		let [node] = ui.query_all(".ft-rename").expect("a selector")[..] else {
+			panic!("one field");
+		};
+		let r = ui.rect(node).raw();
+		(r.y, r.y + r.h)
+	}
+
+	let mut folder = Folder::open("files-name-field");
+	let tree = folder.kept.parent().expect("its folder").join("names");
+	std::fs::create_dir_all(&tree).expect("the folder");
+	for name in ["a.txt", "b.txt", "zebra.txt"] {
+		std::fs::write(tree.join(name), "text").expect("a file");
+	}
+	folder.run(&format!("files root {}", tree.display()));
+	folder.run("files wait");
+	folder.run("files cursor a.txt");
+	let before = names(&mut folder);
+	assert_eq!(before.len(), 3);
+
+	// `untitled` sorts between `b.txt` and `zebra.txt`.
+	folder.press("cmd+n");
+	let (open, at) = (names(&mut folder), field(&mut folder));
+	assert_eq!(open[..2], before[..2]);
+	assert!(open[1].1 <= at.0 && at.1 <= open[2].0, "{open:?} around {at:?}");
+	folder.press("Escape");
+	assert_eq!(names(&mut folder), before);
+
+	folder.press("F2");
+	assert_eq!(names(&mut folder), before[1..]);
+	folder.press("Escape");
+	assert_eq!(names(&mut folder), before);
 }
 
 /// ⇧⌘N makes a folder while a row of Files has the focus, though it starts a
