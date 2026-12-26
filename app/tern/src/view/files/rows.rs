@@ -776,6 +776,7 @@ fn run(app: &mut Tern, motion: Option<Motion>) {
 		return;
 	};
 	super::set_rows_len(app);
+	super::ops::follow(app);
 	let here = super::here(app);
 	let focused = super::has_focus(app);
 	let nav = app.tree.root;

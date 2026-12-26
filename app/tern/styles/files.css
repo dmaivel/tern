@@ -685,9 +685,9 @@
 		outline: none;
 		padding-bottom: 6px;
 	}
-	/* a new entry's field is a row more */
+	/* a new entry's field is a row more (--tree-row-h is the rows' own) */
 	.ft-body.naming {
-		padding-bottom: 30px;
+		padding-bottom: calc(6px + 24px);
 	}
 	/* the selection's label color changes at once (macOS source lists), only the background fades: a color transition
    would restyle the label on every frame of it; the indent is the chevron's margin (rows.rs), not kit's `--d` padding.
